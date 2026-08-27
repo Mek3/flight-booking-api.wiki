@@ -1,6 +1,7 @@
 <html>
 <body>
 <!--StartFragment--><html><head></head><body><h1>Architecture</h1>
+<p><a href="https://github.com/Mek3/flight-booking-api/wiki">← Back to Wiki Home</a></p>
 <h2>Style: Modular Monolith</h2>
 <p>The project is a single deployable Spring Boot application, organized into cohesive packages by technical layer rather than split into services. At this stage of the project, a well-structured monolith gives more signal about design discipline than a premature microservices split would — service boundaries can be extracted later, once domain boundaries have proven stable under real features (bookings, pricing, notifications).</p>
 <h2>Layering</h2>
@@ -40,9 +41,11 @@ specifications/ | JPA Criteria API specifications (FlightSpecification) powering
 <li><strong>Template-method-flavored inheritance</strong> — <code>BaseEntity</code> as a <code>@MappedSuperclass</code> centralizes audit fields and the <code>markAsDeleted()</code> soft-delete behavior so every entity gets consistent auditing without repeating it.</li>
 <li><strong>Strategy-shaped locking</strong> — reservation flows lean on JPA Optimistic Locking (<code>@Version</code>) for concurrent purchase attempts; the seat-materialization path additionally uses database-level idempotency (<code>INSERT IGNORE</code> + unique constraint) rather than application-level locking, because the guarantee needed there is different (safe re-run, not conflict resolution).</li>
 </ul>
-<p>See <a href="https://claude.ai/chat/Technical-Decisions">Technical Decisions</a> for the reasoning behind the less obvious choices above.</p></body></html><!--EndFragment-->
+<p>See <a href="https://github.com/Mek3/flight-booking-api/wiki/Technical-Decisions">Technical Decisions</a> for the reasoning behind the less obvious choices above.</p></body></html><!--EndFragment-->
 </body>
 </html># Architecture
+
+[[← Back to Wiki Home](https://github.com/Mek3/flight-booking-api/wiki)](https://github.com/Mek3/flight-booking-api/wiki)
 
 ## Style: Modular Monolith
 
@@ -87,4 +90,4 @@ Controller  →  Service (interface + Impl)  →  Repository  →  Entity
 * **Template-method-flavored inheritance** — `BaseEntity` as a `@MappedSuperclass` centralizes audit fields and the `markAsDeleted()` soft-delete behavior so every entity gets consistent auditing without repeating it.
 * **Strategy-shaped locking** — reservation flows lean on JPA Optimistic Locking (`@Version`) for concurrent purchase attempts; the seat-materialization path additionally uses database-level idempotency (`INSERT IGNORE` + unique constraint) rather than application-level locking, because the guarantee needed there is different (safe re-run, not conflict resolution).
 
-See [[Technical Decisions](https://claude.ai/chat/Technical-Decisions)](Technical-Decisions) for the reasoning behind the less obvious choices above.
+See [[Technical Decisions](https://github.com/Mek3/flight-booking-api/wiki/Technical-Decisions)](https://github.com/Mek3/flight-booking-api/wiki/Technical-Decisions) for the reasoning behind the less obvious choices above.
