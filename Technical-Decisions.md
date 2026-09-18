@@ -71,3 +71,75 @@ Distributed execution safety is handled separately by ShedLock (`@SchedulerLock`
 **Context.** It would be possible to split scheduling, seat inventory, and reservations into separate services.
 
 **Decision.** Stay a single deployable application for now. A cleanly layered monolith with clear package boundaries demonstrates architectural discipline more convincingly than a microservices split done prematurely, before the domain boundaries have been tested against real feature growth (pricing, multi-segment itineraries, payments). Service extraction remains an option once those boundaries prove stable.
+
+---
+
+## 7. Round Trips as Separate Itineraries
+
+**Context.** A booking can cover a one-way trip, a return trip, or a multi-city route. Routing validation compares each segment's arrival against the next segment's departure, derives the layover from the gap, and rejects anything outside the minimum and maximum connection windows.
+
+**Decision.** A booking holds one or more itineraries, ordered by `sequence_order`. An outbound journey is one itinerary; its return is another. Temporal validation runs *within* an itinerary and never *across* itineraries. A direct flight is an itinerary with a single segment.
+
+**Why not one itinerary per booking?** The four days between an outbound flight and its return are not a layover. With both legs in one itinerary, the maximum-layover rule would reject a perfectly valid booking, and the minimum-connection-time rule would be comparing two flights the passenger was never meant to connect between. Putting the boundary in the data model rather than in a condition inside the validator means a future query cannot accidentally treat an outbound and a return as connected — they are not in the same itinerary to begin with.
+
+**Why no special case for direct flights?** Four of the five routing rules compare *pairs* of consecutive segments, and a one-segment itinerary contains no pairs, so the loop runs zero times. A branch would create a second code path that most bookings never exercise and that drifts out of step with the first.
+
+---
+
+## 8. Segments Reference Flight Instances
+
+**Context.** A `flight_segment` is one leg of an itinerary. It needs a departure time, an arrival time, and two airports — all of which already exist on the `flight_instance` it points at.
+
+**Decision.** The segment stores `itinerary_id`, `flight_instance_id` and `segment_order`, and nothing else. Times and airports are read through the referenced instance. The schedule additionally carries an `arrival_day_offset`, because splitting a full timestamp into a `LocalDate` on the instance and a `LocalTime` on the schedule loses the day on which an overnight flight lands.
+
+**Why not copy the times onto the segment?** A copied time is correct only until the flight is rescheduled, and then every booked segment holds a stale value with no mechanism to reconcile them — a passenger would see the time they booked rather than the time the aircraft leaves. Reading through the instance makes the operational record the only source of truth, and a delay propagates for free to the layover, the cancellation window and the response payload.
+
+**Why an explicit day offset instead of inferring it?** Comparing clock times works for any flight under twenty-four hours, but it is a heuristic rather than a fact, it cannot express a flight longer than a day, and it leaves the intent implicit. Without it, a 23:00 → 06:00 flight reconstructs as landing seventeen hours before it departs and routing validation rejects a valid segment.
+
+**Known limitation.** Airports carry no timezone, so the inference this column replaces would break for westbound long-haul crossing the date line. Layover calculation is unaffected — both sides of a connection share an airport and therefore a zone — but total segment duration is not trustworthy for those routes until airports carry a zone.
+
+---
+
+## 9. Pessimistic Locking for Seat Holds
+
+**Context.** When an itinerary has connections, a booking needs one seat on each aircraft, and either all of them are secured or none is. A specific seat on a busy flight is exactly where contention concentrates.
+
+**Decision.** `SELECT ... FOR UPDATE` on the contested `seat` rows, acquired in an order sorted in Java, with `NOWAIT`. One transaction covers every seat of the booking, so a failure on the last one rolls back the holds already inserted and releases every lock at once.
+
+**Why not optimistic locking?** It suits low contention, where a conflict is rare and a retry is cheap. Neither holds here: the transaction spans several seats across several aircraft, so a conflict detected at write time on the last seat discards the work done on all the others. Preventing the conflict costs less than retrying the whole transaction.
+
+**Why sort the ids before locking?** Two transactions requesting the same seats in opposite order form a wait cycle — each holds what the other needs. Sorting removes the cycle by construction: the second transaction waits for the first, then fails its availability check cleanly. `ORDER BY` inside the query does not achieve this, since it orders the result set rather than the sequence in which InnoDB takes the locks.
+
+**Why `NOWAIT` rather than a wait window?** MySQL has no per-statement lock timeout, so the choice is between failing immediately and the fifty-second server default. For a shopping cart, telling a client to retry beats holding a thread. The cost is zero tolerance: two simultaneous requests for one seat mean an immediate rejection for the second, even if the first would have finished in milliseconds.
+
+**Why lock `seat` rather than `seat_reservation`?** The reservation row does not exist yet and cannot be locked. The seat acts as the token competitors contend over, which is why it is locked but never modified.
+
+---
+
+## 10. Read Committed While Holding Seat Locks
+
+**Context.** After acquiring the seat locks, the booking flow checks whether any of those seats already has an active reservation.
+
+**Decision.** The booking transaction runs at `READ_COMMITTED` rather than MySQL's default `REPEATABLE READ`.
+
+**Why?** Under `REPEATABLE READ`, a plain `SELECT` reads the snapshot taken when the transaction opened. A locking read always sees the latest committed row, but the availability check that *follows* the lock is an ordinary read — so the sequence was: transaction A takes the lock, inserts its hold, commits and releases; transaction B acquires the lock, then reads a snapshot in which A's hold does not exist, concludes the seat is free, and inserts. The lock was working; the check after it was not. The concurrency test failed with a duplicate-key violation, which meant the unique constraint was what actually prevented the overselling.
+
+**Why not make the check a locking read?** That would also work, but under `REPEATABLE READ` a locking read over a range with no matching rows takes gap locks, which can reintroduce the very deadlocks the sorted acquisition order was designed to eliminate. Lowering the isolation addresses the cause rather than the symptom.
+
+**A note on the constraint.** A unique index over a generated `occupied_flag` column guarantees one active reservation per seat regardless of what the application does. It is on the seat alone, not on `(seat, segment)`: two bookings on the same flight produce two distinct segment rows, so the composite version would have permitted selling the same seat twice. Because the flag evaluates to `NULL` for any status other than `HELD` or `CONFIRMED`, and MySQL does not treat `NULL`s as colliding, an expired hold frees its seat while the row survives as an audit trail.
+
+---
+
+## 11. Seat-Level TTL Ownership
+
+**Context.** A held seat must return to the available pool if payment does not arrive within fifteen minutes, and a payment arriving milliseconds before the sweep must not lose its seats.
+
+**Decision.** `seat_reservation.held_until` is the only deadline in the system; the reservation carries none of its own. A `@Scheduled` sweep guarded by ShedLock starts from expired holds, moves them to `EXPIRED`, and then expires the owning reservation only if no hold still occupies a seat for it. Seats are released by state, never by deleting the row. Confirmation of a booking's holds uses a query with no condition on `held_until`.
+
+**Why not measure reservation age from `created_at`?** What expires is a held seat, not a cart — a reservation whose seats have all expired is a consequence of that, not the other way round. And `created_at` is immutable: extending a customer's cart moves `held_until` and leaves the reservation's own deadline untouched, so the two could disagree with no way to reconcile them. One clock cannot drift from itself.
+
+**Why no time filter when confirming?** A hold one nanosecond from expiry must still be confirmable — filtering on a live window would lose exactly the edge case this is meant to handle. The protection against confirming something already expired comes from the state machine instead: `EXPIRED` is terminal and cannot transition to `CONFIRMED`.
+
+**How the race resolves.** The sweep releases expired holds, then counts the ones still occupying a seat before touching the reservation. If payment confirmed them moments earlier they are no longer `HELD`, the count is not zero, and the reservation is left alone. No timestamp comparison decides which happened first.
+
+**Why the sweep runs every minute for a fifteen-minute TTL.** The TTL is how long a seat is held; the sweep frequency determines how soon after that it is actually released. A sweep at the TTL interval would leave a seat blocked for up to thirty minutes. Running every minute caps the delay at one, and the cost is negligible — the query hits an index on `(status, held_until)` and normally returns nothing. Worth recording: ShedLock's `lockAtLeastFor` is not a safety margin but a floor on how often the job can run, and a value copied from the daily generation jobs silently skipped four runs out of five.
